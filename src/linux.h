@@ -276,3 +276,245 @@ struct lx_sysinfo {
     uint32_t mem_unit;
     char reserved[4];
 };
+
+/* ---- poll / epoll ---- */
+#define LX_POLLIN     0x001
+#define LX_POLLPRI    0x002
+#define LX_POLLOUT    0x004
+#define LX_POLLERR    0x008
+#define LX_POLLHUP    0x010
+#define LX_POLLNVAL   0x020
+#define LX_POLLRDNORM 0x040
+#define LX_POLLWRNORM 0x100
+
+#define LX_EPOLLIN      0x001u
+#define LX_EPOLLOUT     0x004u
+#define LX_EPOLLERR     0x008u
+#define LX_EPOLLHUP     0x010u
+#define LX_EPOLLRDHUP   0x2000u
+#define LX_EPOLLONESHOT (1u << 30)
+#define LX_EPOLLET      (1u << 31)
+
+#define LX_EPOLL_CTL_ADD 1
+#define LX_EPOLL_CTL_DEL 2
+#define LX_EPOLL_CTL_MOD 3
+
+/* only packed on x86_64! on arm64 there are 4 bytes of padding after events */
+struct lx_epoll_event {
+    uint32_t events;
+    uint32_t pad;
+    uint64_t data;
+};
+
+/* ---- mm ---- */
+#define LX_PROT_READ   1
+#define LX_PROT_WRITE  2
+#define LX_PROT_EXEC   4
+
+#define LX_MAP_SHARED           0x01
+#define LX_MAP_PRIVATE          0x02
+#define LX_MAP_FIXED            0x10
+#define LX_MAP_ANONYMOUS        0x20        /* 0x1000 on macOS! */
+#define LX_MAP_FIXED_NOREPLACE  0x100000
+
+#define LX_MADV_DONTNEED 4
+
+/* ---- processes / threads ---- */
+#define LX_CLONE_VM             0x00000100
+#define LX_CLONE_VFORK          0x00004000
+#define LX_CLONE_THREAD         0x00010000
+#define LX_CLONE_SETTLS         0x00080000
+#define LX_CLONE_PARENT_SETTID  0x00100000
+#define LX_CLONE_CHILD_CLEARTID 0x00200000
+#define LX_CLONE_CHILD_SETTID   0x01000000
+
+#define LX_WNOHANG 1
+
+#define LX_FUTEX_WAIT           0
+#define LX_FUTEX_WAKE           1
+#define LX_FUTEX_REQUEUE        3
+#define LX_FUTEX_CMP_REQUEUE    4
+#define LX_FUTEX_WAIT_BITSET    9
+#define LX_FUTEX_WAKE_BITSET    10
+#define LX_FUTEX_PRIVATE_FLAG   128
+#define LX_FUTEX_CLOCK_REALTIME 256
+
+#define LX_CLOCK_REALTIME           0
+#define LX_CLOCK_MONOTONIC          1
+#define LX_CLOCK_PROCESS_CPUTIME_ID 2
+#define LX_CLOCK_THREAD_CPUTIME_ID  3
+#define LX_CLOCK_REALTIME_COARSE    5
+#define LX_TIMER_ABSTIME            1
+
+/* ---- signals ---- */
+#define LX_SIGHUP     1
+#define LX_SIGINT     2
+#define LX_SIGQUIT    3
+#define LX_SIGILL     4
+#define LX_SIGTRAP    5
+#define LX_SIGABRT    6
+#define LX_SIGBUS     7
+#define LX_SIGFPE     8
+#define LX_SIGKILL    9
+#define LX_SIGUSR1   10
+#define LX_SIGSEGV   11
+#define LX_SIGUSR2   12
+#define LX_SIGPIPE   13
+#define LX_SIGALRM   14
+#define LX_SIGTERM   15
+#define LX_SIGCHLD   17
+#define LX_SIGCONT   18
+#define LX_SIGSTOP   19
+#define LX_SIGTSTP   20
+#define LX_SIGTTIN   21
+#define LX_SIGTTOU   22
+#define LX_SIGURG    23
+#define LX_SIGWINCH  28
+#define LX_NSIG      64
+
+#define LX_SIG_DFL 0ul
+#define LX_SIG_IGN 1ul
+
+#define LX_SA_SIGINFO   0x00000004ul
+#define LX_SA_RESTORER  0x04000000ul
+#define LX_SA_ONSTACK   0x08000000ul
+#define LX_SA_RESTART   0x10000000ul
+#define LX_SA_NODEFER   0x40000000ul
+#define LX_SA_RESETHAND 0x80000000ul
+
+#define LX_SS_DISABLE   2
+#define LX_SEGV_MAPERR  1
+#define LX_SEGV_ACCERR  2
+
+/* kernel sigaction, not the libc one (different field order) */
+struct lx_sigaction {
+    uint64_t handler;
+    uint64_t flags;
+    uint64_t restorer;
+    uint64_t mask;
+};
+
+struct lx_stack {
+    uint64_t sp;
+    int32_t flags;
+    int32_t pad;
+    uint64_t size;
+};
+
+/*
+ * Signal frame, i.e. what gets pushed on the user stack for a handler.
+ * From arch/arm64/include/uapi/asm/{sigcontext,ucontext}.h and struct
+ * rt_sigframe in arch/arm64/kernel/signal.c. Has to match exactly because
+ * userspace looks inside (unwinders, gdb, sigsetjmp/longjmp, Go runtime...).
+ */
+struct lx_siginfo {
+    int32_t signo, err, code, pad;
+    union {
+        struct { int32_t pid, uid, status; } chld;  /* SIGCHLD */
+        uint64_t addr;                              /* SIGSEGV etc */
+    };
+    uint8_t rest[96];
+};
+
+struct lx_sigcontext {
+    uint64_t fault_address;
+    uint64_t regs[31];
+    uint64_t sp;
+    uint64_t pc;
+    uint64_t pstate;
+    uint8_t reserved[4096] __attribute__((aligned(16)));    /* records: fpsimd_context, ..., terminator */
+};
+
+struct lx_ucontext {
+    uint64_t flags;
+    uint64_t link;
+    struct lx_stack stack;
+    uint64_t sigmask;
+    uint8_t unused[120];        /* sigset_t is padded to 1024 bits */
+    struct lx_sigcontext mcontext;
+};
+
+struct lx_rt_sigframe {
+    struct lx_siginfo info;
+    struct lx_ucontext uc;
+};
+
+struct lx_fpsimd_context {
+    uint32_t magic, size;       /* struct _aarch64_ctx */
+    uint32_t fpsr, fpcr;
+    __uint128_t vregs[32];
+};
+#define LX_FPSIMD_MAGIC 0x46508001u
+
+_Static_assert(sizeof(struct lx_siginfo) == 128, "siginfo");
+_Static_assert(sizeof(struct lx_rt_sigframe) == 4688, "rt_sigframe");
+
+/* ---- ELF ---- */
+typedef struct {
+    uint8_t  e_ident[16];
+    uint16_t e_type;
+    uint16_t e_machine;
+    uint32_t e_version;
+    uint64_t e_entry;
+    uint64_t e_phoff;
+    uint64_t e_shoff;
+    uint32_t e_flags;
+    uint16_t e_ehsize;
+    uint16_t e_phentsize;
+    uint16_t e_phnum;
+    uint16_t e_shentsize;
+    uint16_t e_shnum;
+    uint16_t e_shstrndx;
+} Elf64_Ehdr;
+
+typedef struct {
+    uint32_t p_type;
+    uint32_t p_flags;
+    uint64_t p_offset;
+    uint64_t p_vaddr;
+    uint64_t p_paddr;
+    uint64_t p_filesz;
+    uint64_t p_memsz;
+    uint64_t p_align;
+} Elf64_Phdr;
+
+#define ET_EXEC     2
+#define ET_DYN      3
+#define EM_AARCH64  183
+#define PT_LOAD     1
+#define PT_INTERP   3
+#define PF_X        1
+#define PF_W        2
+#define PF_R        4
+
+/* auxv keys */
+#define AT_NULL          0
+#define AT_PHDR          3
+#define AT_PHENT         4
+#define AT_PHNUM         5
+#define AT_PAGESZ        6
+#define AT_BASE          7
+#define AT_FLAGS         8
+#define AT_ENTRY         9
+#define AT_UID          11
+#define AT_EUID         12
+#define AT_GID          13
+#define AT_EGID         14
+#define AT_PLATFORM     15
+#define AT_HWCAP        16
+#define AT_CLKTCK       17
+#define AT_SECURE       23
+#define AT_RANDOM       25
+#define AT_HWCAP2       26
+#define AT_EXECFN       31
+#define AT_SYSINFO_EHDR 33
+
+/*
+ * AT_HWCAP: fp, asimd, aes, pmull, sha1, sha2, crc32, atomics (bits 0,1,3-8).
+ * Every Apple Silicon cpu has these so I don't bother probing.
+ * Deliberately NOT setting HWCAP_CPUID: glibc would then try to read
+ * MIDR_EL1 with mrs and we'd have to emulate that.
+ */
+#define LX_HWCAP_BASELINE 0x1fbul
+
+#endif
