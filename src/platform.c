@@ -143,3 +143,261 @@ void platform_init(uint64_t ram_mb)
     *(uint64_t *)ipa_to_host(l2) = l3 | PTE_VALID | PTE_TABLE;
     *(uint64_t *)ipa_to_host(l3) = kpage | PTE_VALID | PTE_TABLE | PTE_AF | PTE_SHARED | PTE_RO | PTE_UXN;
 }
+
+/* ---------- vcpu ---------- */
+
+uint64_t reg_get(struct task *t, hv_reg_t r)
+{
+    uint64_t v;
+    HV(hv_vcpu_get_reg(t->vcpu, r, &v));
+    return v;
+}
+
+void reg_set(struct task *t, hv_reg_t r, uint64_t v)
+{
+    HV(hv_vcpu_set_reg(t->vcpu, r, v));
+}
+
+uint64_t sys_get(struct task *t, hv_sys_reg_t r)
+{
+    uint64_t v;
+    HV(hv_vcpu_get_sys_reg(t->vcpu, r, &v));
+    return v;
+}
+
+void sys_set(struct task *t, hv_sys_reg_t r, uint64_t v)
+{
+    HV(hv_vcpu_set_sys_reg(t->vcpu, r, v));
+}
+
+/* for debugging: print everything we know about a stopped vcpu */
+void dump_regs(struct task *t)
+{
+    fprintf(stderr, "pc=%llx cpsr=%llx\n", reg_get(t, HV_REG_PC), reg_get(t, HV_REG_CPSR));
+    fprintf(stderr, "elr_el1=%llx spsr_el1=%llx esr_el1=%llx far_el1=%llx sp_el0=%llx\n",
+            sys_get(t, HV_SYS_REG_ELR_EL1), sys_get(t, HV_SYS_REG_SPSR_EL1), sys_get(t, HV_SYS_REG_ESR_EL1),
+            sys_get(t, HV_SYS_REG_FAR_EL1), sys_get(t, HV_SYS_REG_SP_EL0));
+    for (int i = 0; i < 31; i++)
+        fprintf(stderr, "x%-2d=%016llx%s", i, reg_get(t, REG_X(i)), (i % 4 == 3) ? "\n" : "  ");
+    fprintf(stderr, "\n");
+}
+
+/*
+ * Point TTBR0 at the task's page tables. The ASID goes in the top 16 bits.
+ * All vcpus are in the same VM so their TLB entries would get mixed up
+ * between processes without it.
+ */
+void vcpu_set_mm(struct task *t)
+{
+    struct mm *mm = t->p->mm;
+
+    sys_set(t, HV_SYS_REG_TTBR0_EL1, mm->pgd | ((uint64_t)mm->asid << 48));
+}
+
+/*
+ * Has to be called on the thread that will run the vcpu, HVF binds a vcpu
+ * to the thread that created it.
+ */
+int vcpu_create(struct task *t)
+{
+    if (hv_vcpu_create(&t->vcpu, &t->exit, NULL) != HV_SUCCESS)
+        return -1;      /* most likely hit the vcpu limit (64 on my machine) */
+    t->vcpu_live = true;
+
+    /*
+     * TCR_EL1: 39 bit VAs + 4k granule for both TTBR0 and TTBR1, cacheable
+     * inner-shareable table walks, IPS copied from ID_AA64MMFR0.PARange.
+     * (TG0 = 0 means 4k, TG1 uses a different encoding where 2 means 4k...)
+     */
+    uint64_t parange = sys_get(t, HV_SYS_REG_ID_AA64MMFR0_EL1) & 7;
+    uint64_t tcr = 0;
+    tcr |= 25ul;                                    // T0SZ
+    tcr |= (1ul << 8) | (1ul << 10) | (3ul << 12);  // IRGN0, ORGN0, SH0
+    tcr |= 25ul << 16;                              // T1SZ
+    tcr |= (1ul << 24) | (1ul << 26) | (3ul << 28); // IRGN1, ORGN1, SH1
+    tcr |= 2ul << 30;                               // TG1 = 4k
+    tcr |= parange << 32;                           // IPS
+    sys_set(t, HV_SYS_REG_TCR_EL1, tcr);
+    sys_set(t, HV_SYS_REG_MAIR_EL1, 0xff);          // attr 0 = normal memory, WB cacheable
+    sys_set(t, HV_SYS_REG_TTBR1_EL1, kernel_pgd);
+    sys_set(t, HV_SYS_REG_VBAR_EL1, KERNEL_VA);
+    sys_set(t, HV_SYS_REG_CPACR_EL1, 3ul << 20);    // FPEN: no FP/SIMD traps
+
+    /*
+     * SCTLR_EL1: M (mmu), C, I (caches), and DZE/UCT/UCI so that EL0 can
+     * use dc zva, read CTR_EL0 and do cache maintenance, like on linux.
+     * Without the MMU everything is device memory and atomics fault.
+     */
+    uint64_t sctlr = sys_get(t, HV_SYS_REG_SCTLR_EL1);
+    sctlr |= (1ul << 0) | (1ul << 2) | (1ul << 12);
+    sctlr |= (1ul << 14) | (1ul << 15) | (1ul << 26);
+    sys_set(t, HV_SYS_REG_SCTLR_EL1, sctlr);
+
+    /*
+     * For the vdso: allow EL0 to read CNTVCT_EL0 (EL0VCTEN) and make the
+     * counter equal to mach_absolute_time(). hv_vcpu.h says
+     * CNTVCT_EL0 = mach_absolute_time() - vtimer_offset.
+     */
+    sys_set(t, HV_SYS_REG_CNTKCTL_EL1, sys_get(t, HV_SYS_REG_CNTKCTL_EL1) | 2);
+    HV(hv_vcpu_set_vtimer_offset(t->vcpu, 0));
+
+    /* start out parked like any other stopped vcpu */
+    reg_set(t, HV_REG_PC, KVA_ERET);
+    reg_set(t, HV_REG_CPSR, PSTATE_EL1H);
+    vcpu_set_mm(t);
+    return 0;
+}
+
+void vcpu_destroy(struct task *t)
+{
+    t->vcpu_live = false;
+    hv_vcpu_destroy(t->vcpu);
+}
+
+/*
+ * Run guest code until something happens that the kernel has to look at.
+ * Returns EV_TRAP for a sync exception from EL0 (syscall, fault, ... the
+ * caller reads ESR_EL1) or EV_KICK if somebody called vcpu_kick() on us.
+ * In both cases the vcpu is parked at the eret afterwards.
+ */
+int vcpu_run(struct task *t)
+{
+    for (;;) {
+        HV(hv_vcpu_run(t->vcpu));
+
+        if (t->exit->reason == HV_EXIT_REASON_EXCEPTION) {
+            uint64_t syn = t->exit->exception.syndrome;
+            if ((syn >> 26) == EC_HVC && (syn & 0xffff) == VEC_EL0_SYNC)
+                return EV_TRAP;
+            /* any other vector, or a stage 2 fault: bug on our side */
+            dump_regs(t);
+            die("unexpected VM exit: syndrome=%llx va=%llx", syn, t->exit->exception.virtual_address);
+        }
+
+        if (t->exit->reason == HV_EXIT_REASON_CANCELED) {
+            uint64_t pc = reg_get(t, HV_REG_PC);
+            uint64_t cpsr = reg_get(t, HV_REG_CPSR);
+
+            if ((cpsr & 0xf) == 0) {
+                /*
+                 * Kicked while in EL0. Do by hand what an exception would
+                 * have done (save pc/pstate in ELR/SPSR) and park.
+                 */
+                sys_set(t, USER_PC, pc);
+                sys_set(t, USER_PSTATE, cpsr);
+                reg_set(t, HV_REG_PC, KVA_ERET);
+                reg_set(t, HV_REG_CPSR, PSTATE_EL1H);
+                return EV_KICK;
+            }
+            if (pc == KVA_ERET)
+                return EV_KICK;     /* hadn't left yet */
+            /*
+             * Otherwise we are at EL1 between exception entry and the hvc.
+             * Can't treat that as a kick or the syscall would get lost,
+             * just continue and the hvc exit comes right after.
+             */
+            continue;
+        }
+
+        /* HV_EXIT_REASON_VTIMER_ACTIVATED etc: don't care */
+    }
+}
+
+/*
+ * Force the vcpu out of hv_vcpu_run(). If it is not running right now the
+ * next hv_vcpu_run() returns immediately instead (documented in hv_vcpu.h),
+ * so there is no lost-kick race.
+ */
+void vcpu_kick(struct task *t)
+{
+    if (t->vcpu_live)
+        hv_vcpus_exit(&t->vcpu, 1);
+}
+
+/*
+ * The host can't invalidate the guest's stage 1 TLB from outside, a TLBI has
+ * to be executed in the guest at EL1. So after removing or downgrading PTEs
+ * we point the vcpu at the stub (tlbi vmalle1is; dsb; isb; hvc) and run it.
+ * The "is" variant broadcasts to the other vcpus.
+ *
+ * Called with the bkl held, on the current task's vcpu.
+ *
+ * NB: macOS 27 has hv_vcpu_invalidate_tlb() which would probably replace
+ * this, but it doesn't exist on older versions.
+ * TODO: flush only the affected range/asid instead of everything
+ */
+void tlb_flush(void)
+{
+    struct task *t = current;
+
+    reg_set(t, HV_REG_PC, KVA_TLB_STUB);
+    for (;;) {
+        HV(hv_vcpu_run(t->vcpu));
+        if (t->exit->reason != HV_EXIT_REASON_EXCEPTION)
+            continue;   /* got kicked in the middle, finish the flush first */
+        uint64_t syn = t->exit->exception.syndrome;
+        if ((syn >> 26) == EC_HVC && (syn & 0xffff) == HVC_TLB_DONE)
+            break;
+        dump_regs(t);
+        die("unexpected VM exit in tlb stub: syndrome=%llx", syn);
+    }
+    reg_set(t, HV_REG_PC, KVA_ERET);
+}
+
+void ctx_save(struct task *t, struct cpu_ctx *c)
+{
+    for (int i = 0; i < 31; i++)
+        c->x[i] = reg_get(t, REG_X(i));
+    c->sp = sys_get(t, USER_SP);
+    c->pc = sys_get(t, USER_PC);
+    c->pstate = sys_get(t, USER_PSTATE);
+    c->tpidr = sys_get(t, HV_SYS_REG_TPIDR_EL0);
+    c->fpcr = reg_get(t, HV_REG_FPCR);
+    c->fpsr = reg_get(t, HV_REG_FPSR);
+    for (int i = 0; i < 32; i++)
+        HV(hv_vcpu_get_simd_fp_reg(t->vcpu, HV_SIMD_FP_REG_Q0 + i, (hv_simd_fp_uchar16_t *)&c->v[i]));
+}
+
+void ctx_load(struct task *t, const struct cpu_ctx *c)
+{
+    for (int i = 0; i < 31; i++)
+        reg_set(t, REG_X(i), c->x[i]);
+    sys_set(t, USER_SP, c->sp);
+    sys_set(t, USER_PC, c->pc);
+    sys_set(t, USER_PSTATE, c->pstate);
+    sys_set(t, HV_SYS_REG_TPIDR_EL0, c->tpidr);
+    reg_set(t, HV_REG_FPCR, c->fpcr);
+    reg_set(t, HV_REG_FPSR, c->fpsr);
+    for (int i = 0; i < 32; i++)
+        HV(hv_vcpu_set_simd_fp_reg(t->vcpu, HV_SIMD_FP_REG_Q0 + i, *(const hv_simd_fp_uchar16_t *)&c->v[i]));
+}
+
+/* ---------- time ---------- */
+
+/*
+ * CLOCK_MONOTONIC = mach_absolute_time() in ns. The guest sees the same
+ * counter in CNTVCT_EL0 (vtimer offset is 0), so the vdso can do this exact
+ * computation without trapping.
+ */
+uint64_t mono_ns(void)
+{
+    static mach_timebase_info_data_t tb;
+
+    if (tb.denom == 0)
+        mach_timebase_info(&tb);
+    uint64_t ticks = mach_absolute_time();
+    /* split the division so ticks * numer can't overflow */
+    return ticks / tb.denom * tb.numer + ticks % tb.denom * tb.numer / tb.denom;
+}
+
+/*
+ * CLOCK_REALTIME is monotonic + an offset sampled once in platform_init().
+ * It used to call clock_gettime(CLOCK_REALTIME) here, but then the syscall
+ * and the vdso (which only knows the offset) could disagree by a little and
+ * the vdso test failed every now and then. Downside: we don't notice if the
+ * host clock gets adjusted while we run.
+ */
+uint64_t real_ns(void)
+{
+    return mono_ns() + realtime_offset;
+}
