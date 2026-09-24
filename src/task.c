@@ -393,3 +393,223 @@ fail:
     }
     return -LX_EAGAIN;
 }
+
+/* ---------- exit ---------- */
+
+static void wake_process(struct process *p)
+{
+    for (struct task *t = tasks; t; t = t->next)
+        if (t->p == p)
+            task_wake(t);
+}
+
+/*
+ * Start a group exit. Just sets the flag and gets every thread's attention,
+ * each thread then exits by itself in task_main.
+ * status is in wait4 format (exit code << 8, or the signal number).
+ */
+void process_kill(struct process *p, int status)
+{
+    if (p->exiting)
+        return;
+    p->exiting = true;
+    p->exit_status = status;
+    for (struct task *t = tasks; t; t = t->next) {
+        if (t->p != p)
+            continue;
+        task_wake(t);   /* in case it sleeps */
+        vcpu_kick(t);   /* in case it runs */
+    }
+}
+
+/* the child of a vfork is done with the parent's mm (exec or exit) */
+void vfork_done(struct process *p)
+{
+    if (!p->vfork_parent)
+        return;
+    p->vfork_parent->vfork_wait = false;
+    task_wake(p->vfork_parent);
+    p->vfork_parent = NULL;
+}
+
+/* for exec in a multithreaded process: all other threads have to go first */
+void kill_other_threads(struct task *t)
+{
+    while (t->p->nthreads > 1 && !t->p->exiting) {
+        for (struct task *o = tasks; o; o = o->next) {
+            if (o->p == t->p && o != t) {
+                o->killed = true;
+                task_wake(o);
+                vcpu_kick(o);
+            }
+        }
+        /* task_exit() of the others wakes us */
+        task_block(t, NULL, 0, -1);
+    }
+}
+
+/* last thread of p is gone */
+static void process_exit(struct process *p)
+{
+    if (p->pid == 1) {
+        /* init exited, that's the end of everything. convert to a shell style exit code */
+        int status = p->exit_status;
+        if (status & 0x7f)
+            exit(128 + (status & 0x7f));
+        exit(status >> 8);
+    }
+
+    process_release(p);
+    vfork_done(p);
+    p->zombie = true;
+
+    /* reparent our children to init */
+    struct process *init = process_find(1);
+    for (struct process *c = procs; c; c = c->next) {
+        if (c->parent != p)
+            continue;
+        c->parent = init;
+        if (c->zombie)
+            wake_process(init);
+    }
+
+    struct process *parent = p->parent;
+    if (parent->sigact[LX_SIGCHLD].handler == LX_SIG_IGN) {
+        /* parent said it doesn't care, no zombie */
+        process_free(p);
+        return;
+    }
+    signal_send(parent, NULL, LX_SIGCHLD);
+    wake_process(parent);   /* might be sleeping in wait4. SIGCHLD alone doesn't wake it if it's ignored */
+}
+
+/* current thread exits. never returns */
+void task_exit(struct task *t)
+{
+    struct process *p = t->p;
+
+    DBG("exit: pid %d tid %d\n", p->pid, t->tid);
+
+    /* CLONE_CHILD_CLEARTID: this is what pthread_join waits on */
+    if (t->clear_child_tid && p->nthreads > 1) {
+        uint32_t zero = 0;
+        if (copy_to_guest(p->mm, t->clear_child_tid, &zero, 4) == 0)
+            futex_wake(guest_ptr(p->mm, t->clear_child_tid, false), 1);
+    }
+
+    vcpu_destroy(t);
+    task_free(t);
+    current = NULL;
+
+    if (p->nthreads == 0)
+        process_exit(p);
+    else
+        wake_process(p);    /* for kill_other_threads() */
+
+    pthread_mutex_unlock(&bkl);
+    pthread_exit(NULL);
+}
+
+SYSCALL(exit)
+{
+    /* only this thread. the exit code counts if we are the last one */
+    if (t->p->nthreads == 1 && !t->p->exiting)
+        t->p->exit_status = (a[0] & 0xff) << 8;
+    task_exit(t);
+}
+
+SYSCALL(exit_group)
+{
+    process_kill(t->p, (a[0] & 0xff) << 8);
+    task_exit(t);
+}
+
+/* ---------- wait ---------- */
+
+/*
+ * Wait for a child to become a zombie and reap it. pid like in wait4:
+ * >0 that pid, -1 any child, 0 same pgrp as us, < -1 pgrp -pid.
+ * Returns the child's pid (and its status), 0 for WNOHANG, or -errno.
+ */
+static long wait_child(struct task *t, int pid, bool nohang, int *status)
+{
+    for (;;) {
+        bool have_children = false;
+
+        for (struct process *c = procs; c; c = c->next) {
+            if (c->parent != t->p)
+                continue;
+            if (pid > 0 && c->pid != pid)
+                continue;
+            if (pid == 0 && c->pgid != t->p->pgid)
+                continue;
+            if (pid < -1 && c->pgid != -pid)
+                continue;
+
+            have_children = true;
+            if (!c->zombie)
+                continue;
+            int cpid = c->pid;
+            *status = c->exit_status;
+            process_free(c);
+            return cpid;
+        }
+
+        if (!have_children)
+            return -LX_ECHILD;
+        if (nohang)
+            return 0;
+        if (signal_pending(t))
+            return -LX_ERESTARTSYS;
+        task_block(t, NULL, 0, -1);
+    }
+}
+
+/* pid, int *status, options, struct rusage * */
+SYSCALL(wait4)
+{
+    int status = 0;
+    char rusage[144] = {0};     /* sizeof(struct rusage). we don't track any of it */
+
+    long pid = wait_child(t, a[0], a[2] & LX_WNOHANG, &status);
+    if (pid <= 0)
+        return pid;
+    if (a[1] && copy_to_guest(t->p->mm, a[1], &status, sizeof(status)) < 0)
+        return -LX_EFAULT;
+    if (a[3] && copy_to_guest(t->p->mm, a[3], rusage, sizeof(rusage)) < 0)
+        return -LX_EFAULT;
+    return pid;
+}
+
+/* idtype, id, siginfo_t *, options. glibc's posix_spawn uses this one */
+SYSCALL(waitid)
+{
+    int status = 0;
+    int pid;
+
+    switch (a[0]) {
+    case 0:  pid = -1; break;           /* P_ALL */
+    case 1:  pid = a[1]; break;         /* P_PID */
+    default: pid = -(int)a[1]; break;   /* P_PGID */
+    }
+
+    long child = wait_child(t, pid, a[3] & LX_WNOHANG, &status);
+    if (child < 0)
+        return child;
+
+    struct lx_siginfo info = {0};
+    if (child > 0) {
+        info.signo = LX_SIGCHLD;
+        if (status & 0x7f) {
+            info.code = 2;      /* CLD_KILLED */
+            info.chld.status = status & 0x7f;
+        } else {
+            info.code = 1;      /* CLD_EXITED */
+            info.chld.status = status >> 8;
+        }
+        info.chld.pid = child;
+    }
+    if (a[2] && copy_to_guest(t->p->mm, a[2], &info, sizeof(info)) < 0)
+        return -LX_EFAULT;
+    return 0;
+}
