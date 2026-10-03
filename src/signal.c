@@ -182,3 +182,251 @@ void signal_fault(struct task *t, int sig, int code, uint64_t addr)
     struct lx_siginfo info = { .signo = sig, .code = code, .addr = addr };
     setup_frame(t, sig, &info);
 }
+
+/* called before every return to user mode */
+void signal_deliver(struct task *t)
+{
+    struct process *p = t->p;
+
+    while (!p->exiting && !t->killed) {
+        uint64_t ready = (t->pending | p->pending) & ~t->sigmask;
+        int sig = 0;
+        if (ready)
+            sig = __builtin_ctzl(ready) + 1;    /* lowest numbered first */
+        struct lx_sigaction *sa = &p->sigact[sig];
+        bool has_handler = sig && sa->handler != LX_SIG_DFL && sa->handler != LX_SIG_IGN;
+
+        /*
+         * Syscall restart. The syscall we are returning from got
+         * interrupted (-ERESTARTSYS). Rerun it by moving pc back onto the
+         * svc and restoring x0, unless we are about to run a handler that
+         * was installed without SA_RESTART: then it fails with EINTR.
+         * Note that we also restart if there is no signal at all, that
+         * happens when another thread took it.
+         */
+        if (t->restart) {
+            t->restart = false;
+            if (has_handler && !(sa->flags & LX_SA_RESTART)) {
+                reg_set(t, REG_X(0), -LX_EINTR);
+            } else {
+                reg_set(t, REG_X(0), t->restart_x0);
+                sys_set(t, USER_PC, sys_get(t, USER_PC) - 4);
+            }
+        }
+
+        if (sig == 0)
+            break;
+        t->pending &= ~SIGBIT(sig);
+        p->pending &= ~SIGBIT(sig);
+
+        if (has_handler) {
+            struct lx_siginfo info = { .signo = sig };
+            setup_frame(t, sig, &info);
+        } else if (sa->handler == LX_SIG_DFL && !default_ignored(sig)) {
+            DBG("pid %d: fatal signal %d\n", p->pid, sig);
+            process_kill(p, sig);
+        }
+        /* loop: there can be more than one, the frames just stack up */
+    }
+
+    /* temporary mask from sigsuspend & co and no handler ran: put the old one back */
+    if (t->have_saved_sigmask) {
+        t->sigmask = t->saved_sigmask;
+        t->have_saved_sigmask = false;
+    }
+}
+
+/* exec: handlers point into the old binary so they go back to default. SIG_IGN stays */
+void signal_exec_reset(struct task *t)
+{
+    for (int sig = 1; sig <= LX_NSIG; sig++) {
+        if (t->p->sigact[sig].handler != LX_SIG_IGN)
+            memset(&t->p->sigact[sig], 0, sizeof(struct lx_sigaction));
+    }
+    memset(&t->altstack, 0, sizeof(t->altstack));
+}
+
+/* used by sigsuspend, ppoll, pselect, epoll_pwait: mask that is only valid for this one syscall */
+int set_temp_sigmask(struct task *t, uint64_t umask)
+{
+    uint64_t mask;
+
+    if (copy_from_guest(t->p->mm, &mask, umask, sizeof(mask)) < 0)
+        return -LX_EFAULT;
+    t->saved_sigmask = t->sigmask;
+    t->have_saved_sigmask = true;
+    t->sigmask = mask & ~UNBLOCKABLE;
+    return 0;
+}
+
+/* ---------- syscalls ---------- */
+
+SYSCALL(rt_sigreturn)
+{
+    static struct lx_rt_sigframe frame;
+    struct cpu_ctx c;
+
+    /* the frame is at sp, that's where setup_frame left it */
+    if (copy_from_guest(t->p->mm, &frame, sys_get(t, USER_SP), sizeof(frame)) < 0) {
+        process_kill(t->p, LX_SIGSEGV);
+        return 0;
+    }
+
+    struct lx_sigcontext *mc = &frame.uc.mcontext;
+    ctx_save(t, &c);    /* for the things that are not in the frame (tpidr) */
+    memcpy(c.x, mc->regs, sizeof(c.x));
+    c.sp = mc->sp;
+    c.pc = mc->pc;
+    /*
+     * Only take NZCV from the saved pstate. The frame is user controlled,
+     * and pstate also contains the exception level...
+     */
+    c.pstate = mc->pstate & 0xf0000000;
+
+    struct lx_fpsimd_context *fp = (void *)mc->reserved;
+    if (fp->magic == LX_FPSIMD_MAGIC) {
+        c.fpsr = fp->fpsr;
+        c.fpcr = fp->fpcr;
+        memcpy(c.v, fp->vregs, sizeof(c.v));
+    }
+    ctx_load(t, &c);
+    t->sigmask = frame.uc.sigmask & ~UNBLOCKABLE;
+
+    /* syscall_dispatch() puts our return value in x0, so return the restored x0 */
+    return c.x[0];
+}
+
+/* sig, act, oldact, sigsetsize */
+SYSCALL(rt_sigaction)
+{
+    int sig = a[0];
+    struct lx_sigaction new;
+
+    if (sig < 1 || sig > LX_NSIG)
+        return -LX_EINVAL;
+    struct lx_sigaction *sa = &t->p->sigact[sig];
+
+    /* read the new one before writing the old one, they may be the same buffer */
+    if (a[1] && copy_from_guest(t->p->mm, &new, a[1], sizeof(new)) < 0)
+        return -LX_EFAULT;
+    if (a[2] && copy_to_guest(t->p->mm, a[2], sa, sizeof(*sa)) < 0)
+        return -LX_EFAULT;
+    if (a[1]) {
+        if (sig == LX_SIGKILL || sig == LX_SIGSTOP)
+            return -LX_EINVAL;
+        *sa = new;
+    }
+    return 0;
+}
+
+/* how, set, oldset, sigsetsize */
+SYSCALL(rt_sigprocmask)
+{
+    uint64_t set, old = t->sigmask;
+
+    if (a[1]) {
+        if (copy_from_guest(t->p->mm, &set, a[1], sizeof(set)) < 0)
+            return -LX_EFAULT;
+        switch (a[0]) {
+        case 0: t->sigmask |= set; break;       /* SIG_BLOCK */
+        case 1: t->sigmask &= ~set; break;      /* SIG_UNBLOCK */
+        case 2: t->sigmask = set; break;        /* SIG_SETMASK */
+        default:
+            return -LX_EINVAL;
+        }
+        t->sigmask &= ~UNBLOCKABLE;
+    }
+    if (a[2] && copy_to_guest(t->p->mm, a[2], &old, sizeof(old)) < 0)
+        return -LX_EFAULT;
+    /* if this unblocked something pending, signal_deliver picks it up on the way out */
+    return 0;
+}
+
+SYSCALL(rt_sigpending)
+{
+    uint64_t set = (t->pending | t->p->pending) & t->sigmask;
+
+    if (copy_to_guest(t->p->mm, a[0], &set, sizeof(set)) < 0)
+        return -LX_EFAULT;
+    return 0;
+}
+
+SYSCALL(rt_sigsuspend)
+{
+    if (set_temp_sigmask(t, a[0]) < 0)
+        return -LX_EFAULT;
+    while (!signal_pending(t))
+        task_block(t, NULL, 0, -1);
+    return -LX_EINTR;
+}
+
+/* new, old */
+SYSCALL(sigaltstack)
+{
+    struct lx_stack old = t->altstack, new;
+
+    old.flags = old.size ? 0 : LX_SS_DISABLE;
+    if (a[1] && copy_to_guest(t->p->mm, a[1], &old, sizeof(old)) < 0)
+        return -LX_EFAULT;
+    if (a[0]) {
+        if (copy_from_guest(t->p->mm, &new, a[0], sizeof(new)) < 0)
+            return -LX_EFAULT;
+        if (new.flags & LX_SS_DISABLE)
+            memset(&t->altstack, 0, sizeof(t->altstack));
+        else
+            t->altstack = new;
+    }
+    return 0;
+}
+
+SYSCALL(kill)
+{
+    int pid = a[0], sig = a[1];
+    int found = 0;
+
+    if (sig < 0 || sig > LX_NSIG)
+        return -LX_EINVAL;
+
+    for (struct process *p = procs; p; p = p->next) {
+        bool match;
+        if (pid > 0)
+            match = (p->pid == pid);
+        else if (pid == 0)
+            match = (p->pgid == t->p->pgid);
+        else if (pid == -1)
+            match = (p->pid != 1 && p != t->p);     /* everybody except init and ourselves */
+        else
+            match = (p->pgid == -pid);
+        if (!match)
+            continue;
+        found++;
+        if (sig != 0)       /* sig 0 = only check that the process exists */
+            signal_send(p, NULL, sig);
+    }
+    return found ? 0 : -LX_ESRCH;
+}
+
+static long kill_thread(int tid, int sig)
+{
+    if (sig < 0 || sig > LX_NSIG)
+        return -LX_EINVAL;
+    for (struct task *o = tasks; o; o = o->next) {
+        if (o->tid != tid)
+            continue;
+        if (sig != 0)
+            signal_send(o->p, o, sig);
+        return 0;
+    }
+    return -LX_ESRCH;
+}
+
+SYSCALL(tkill)
+{
+    return kill_thread(a[0], a[1]);
+}
+
+/* tgid, tid, sig. we don't check the tgid */
+SYSCALL(tgkill)
+{
+    return kill_thread(a[1], a[2]);
+}
