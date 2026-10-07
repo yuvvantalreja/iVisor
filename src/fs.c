@@ -642,3 +642,586 @@ SYSCALL(lseek)
     file_put(f);
     return ret;
 }
+
+/* ---------- stat & co ---------- */
+
+static int stat_to_guest(struct task *t, const struct stat *st, uint64_t ubuf)
+{
+    struct lx_stat lst;
+
+    memset(&lst, 0, sizeof(lst));
+    lst.st_dev = st->st_dev;
+    lst.st_ino = st->st_ino;
+    lst.st_mode = st->st_mode;      /* S_IF* and permission bits are the same */
+    lst.st_nlink = st->st_nlink;
+    lst.st_uid = 0;                 /* guest runs as root and owns everything */
+    lst.st_gid = 0;
+    lst.st_rdev = st->st_rdev;
+    lst.st_size = st->st_size;
+    lst.st_blksize = 4096;
+    lst.st_blocks = st->st_blocks;
+    lst.atime_sec = st->st_atimespec.tv_sec;
+    lst.atime_nsec = st->st_atimespec.tv_nsec;
+    lst.mtime_sec = st->st_mtimespec.tv_sec;
+    lst.mtime_nsec = st->st_mtimespec.tv_nsec;
+    lst.ctime_sec = st->st_ctimespec.tv_sec;
+    lst.ctime_nsec = st->st_ctimespec.tv_nsec;
+
+    if (copy_to_guest(t->p->mm, ubuf, &lst, sizeof(lst)) < 0)
+        return -LX_EFAULT;
+    return 0;
+}
+
+/* fd, statbuf */
+SYSCALL(fstat)
+{
+    struct file *f = fd_get(t->p, a[0]);
+    struct stat st;
+    long ret;
+
+    if (!f)
+        return -LX_EBADF;
+    if (f->type == F_HOST) {
+        if (fstat(f->hfd, &st) < 0) {
+            file_put(f);
+            return host_errno();
+        }
+    } else {
+        /* eventfd/epoll: make something up */
+        memset(&st, 0, sizeof(st));
+        st.st_mode = 0600;
+    }
+    ret = stat_to_guest(t, &st, a[1]);
+    file_put(f);
+    return ret;
+}
+
+/* dirfd, path, statbuf, flags */
+SYSCALL(newfstatat)
+{
+    char path[LX_PATH_MAX], guest[LX_PATH_MAX], host[LX_PATH_MAX];
+    struct stat st;
+    int flags = a[3];
+    int ret;
+
+    ret = str_from_guest(t->p->mm, path, a[1], sizeof(path));
+    if (ret < 0)
+        return ret;
+
+    /* newer glibc implements fstat(fd) as newfstatat(fd, "", buf, AT_EMPTY_PATH) */
+    if (path[0] == '\0' && (flags & LX_AT_EMPTY_PATH)) {
+        uint64_t args[6] = { a[0], a[2] };
+        return sys_fstat(t, args);
+    }
+
+    ret = path_resolve(t, a[0], path, !(flags & LX_AT_SYMLINK_NOFOLLOW), guest);
+    if (ret < 0)
+        return ret;
+    host_path(guest, host);
+    /* always lstat: path_resolve already followed the last symlink if it was supposed to */
+    if (lstat(host, &st) < 0)
+        return host_errno();
+    return stat_to_guest(t, &st, a[2]);
+}
+
+/* dirfd, path, buf, bufsize */
+SYSCALL(readlinkat)
+{
+    char path[LX_PATH_MAX], guest[LX_PATH_MAX], host[LX_PATH_MAX], link[LX_PATH_MAX];
+    ssize_t n;
+    int ret;
+
+    ret = str_from_guest(t->p->mm, path, a[1], sizeof(path));
+    if (ret < 0)
+        return ret;
+
+    if (strcmp(path, "/proc/self/exe") == 0) {
+        strcpy(link, t->p->exe);
+        n = strlen(link);
+    } else {
+        ret = path_resolve(t, a[0], path, false, guest);
+        if (ret < 0)
+            return ret;
+        host_path(guest, host);
+        n = readlink(host, link, sizeof(link));
+        if (n < 0)
+            return host_errno();
+    }
+
+    /* result is not NUL terminated and silently truncated, that's how readlink works */
+    if ((size_t)n > a[3])
+        n = a[3];
+    if (copy_to_guest(t->p->mm, a[2], link, n) < 0)
+        return -LX_EFAULT;
+    return n;
+}
+
+/* dirfd, path, mode (, flags for faccessat2) */
+SYSCALL(faccessat)
+{
+    char host[LX_PATH_MAX];
+    int ret;
+
+    ret = user_path(t, a[0], a[1], true, host, NULL);
+    if (ret < 0)
+        return ret;
+    /* F_OK/R_OK/W_OK/X_OK have the same values. checked against the host user, not "root" */
+    if (access(host, a[2] & 7) < 0)
+        return host_errno();
+    return 0;
+}
+
+/* statfs(path, buf) and fstatfs(fd, buf). completely fake */
+SYSCALL(statfs)
+{
+    struct lx_statfs s;
+
+    memset(&s, 0, sizeof(s));
+    s.f_type = 0xef53;      /* EXT4_SUPER_MAGIC */
+    s.f_bsize = 4096;
+    s.f_frsize = 4096;
+    s.f_blocks = 1 << 24;
+    s.f_bfree = 1 << 23;
+    s.f_bavail = 1 << 23;
+    s.f_files = 1 << 20;
+    s.f_ffree = 1 << 19;
+    s.f_namelen = 255;
+    if (copy_to_guest(t->p->mm, a[1], &s, sizeof(s)) < 0)
+        return -LX_EFAULT;
+    return 0;
+}
+
+/* fd, buf, bufsize */
+SYSCALL(getdents64)
+{
+    struct file *f = fd_get(t->p, a[0]);
+
+    if (!f)
+        return -LX_EBADF;
+    if (!f->dir) {
+        /* fdopendir takes over the fd it is given, so give it a dup */
+        if (f->type == F_HOST)
+            f->dir = fdopendir(dup(f->hfd));
+        if (!f->dir) {
+            file_put(f);
+            return -LX_ENOTDIR;
+        }
+    }
+
+    size_t size = MIN(a[2], 65536);
+    size_t used = 0;
+    char *buf = calloc(1, size);
+
+    /* convert the host's dirents into linux_dirent64 records until the buffer is full */
+    for (;;) {
+        long pos = telldir(f->dir);
+        struct dirent *de = readdir(f->dir);
+        if (!de)
+            break;
+
+        size_t reclen = offsetof(struct lx_dirent64, d_name) + strlen(de->d_name) + 1;
+        reclen = (reclen + 7) & ~7ul;
+        if (used + reclen > size) {
+            seekdir(f->dir, pos);   /* doesn't fit, unread it */
+            break;
+        }
+
+        struct lx_dirent64 *d = (struct lx_dirent64 *)(buf + used);
+        d->d_ino = de->d_ino;
+        d->d_off = telldir(f->dir);
+        d->d_reclen = reclen;
+        d->d_type = de->d_type;     /* DT_* are the same */
+        strcpy(d->d_name, de->d_name);
+        used += reclen;
+    }
+
+    long ret = used;
+    if (copy_to_guest(t->p->mm, a[1], buf, used) < 0)
+        ret = -LX_EFAULT;
+    free(buf);
+    file_put(f);
+    return ret;
+}
+
+/* ---------- cwd, mkdir, unlink, ... ---------- */
+
+/* buf, size */
+SYSCALL(getcwd)
+{
+    size_t len = strlen(t->p->cwd) + 1;
+
+    if (len > a[1])
+        return -LX_ERANGE;
+    if (copy_to_guest(t->p->mm, a[0], t->p->cwd, len) < 0)
+        return -LX_EFAULT;
+    return len;
+}
+
+/* the cwd is only a string in struct process, we never chdir() on the host */
+static long change_dir(struct task *t, const char *guest)
+{
+    char host[LX_PATH_MAX];
+    struct stat st;
+
+    host_path(guest, host);
+    if (stat(host, &st) < 0)
+        return host_errno();
+    if (!S_ISDIR(st.st_mode))
+        return -LX_ENOTDIR;
+    strcpy(t->p->cwd, guest);
+    return 0;
+}
+
+SYSCALL(chdir)
+{
+    char host[LX_PATH_MAX], guest[LX_PATH_MAX];
+    int ret;
+
+    ret = user_path(t, LX_AT_FDCWD, a[0], true, host, guest);
+    if (ret < 0)
+        return ret;
+    return change_dir(t, guest);
+}
+
+SYSCALL(fchdir)
+{
+    int fd = a[0];
+
+    if (fd < 0 || fd >= NFD || !t->p->fd[fd])
+        return -LX_EBADF;
+    if (!t->p->fd[fd]->path)
+        return -LX_ENOTDIR;
+    return change_dir(t, t->p->fd[fd]->path);
+}
+
+/* dirfd, path, mode */
+SYSCALL(mkdirat)
+{
+    char host[LX_PATH_MAX];
+    int ret;
+
+    ret = user_path(t, a[0], a[1], false, host, NULL);
+    if (ret < 0)
+        return ret;
+    if (mkdir(host, a[2]) < 0)
+        return host_errno();
+    return 0;
+}
+
+/* dirfd, path, flags */
+SYSCALL(unlinkat)
+{
+    char host[LX_PATH_MAX];
+    int ret;
+
+    ret = user_path(t, a[0], a[1], false, host, NULL);
+    if (ret < 0)
+        return ret;
+    if (a[2] & LX_AT_REMOVEDIR)
+        ret = rmdir(host);
+    else
+        ret = unlink(host);
+    if (ret < 0)
+        return host_errno();
+    return 0;
+}
+
+/* olddirfd, oldpath, newdirfd, newpath (, flags for renameat2 which we ignore) */
+SYSCALL(renameat)
+{
+    char from[LX_PATH_MAX], to[LX_PATH_MAX];
+    int ret;
+
+    ret = user_path(t, a[0], a[1], false, from, NULL);
+    if (ret < 0)
+        return ret;
+    ret = user_path(t, a[2], a[3], false, to, NULL);
+    if (ret < 0)
+        return ret;
+    if (rename(from, to) < 0)
+        return host_errno();
+    return 0;
+}
+
+/* olddirfd, oldpath, newdirfd, newpath, flags */
+SYSCALL(linkat)
+{
+    char from[LX_PATH_MAX], to[LX_PATH_MAX];
+    int ret;
+
+    ret = user_path(t, a[0], a[1], false, from, NULL);
+    if (ret < 0)
+        return ret;
+    ret = user_path(t, a[2], a[3], false, to, NULL);
+    if (ret < 0)
+        return ret;
+    if (link(from, to) < 0)
+        return host_errno();
+    return 0;
+}
+
+/* target, newdirfd, linkpath */
+SYSCALL(symlinkat)
+{
+    char target[LX_PATH_MAX], host[LX_PATH_MAX];
+    int ret;
+
+    /* the target is stored as is. it's a guest path and path_resolve interprets it later */
+    ret = str_from_guest(t->p->mm, target, a[0], sizeof(target));
+    if (ret < 0)
+        return ret;
+    ret = user_path(t, a[1], a[2], false, host, NULL);
+    if (ret < 0)
+        return ret;
+    if (symlink(target, host) < 0)
+        return host_errno();
+    return 0;
+}
+
+/* path, length */
+SYSCALL(truncate)
+{
+    char host[LX_PATH_MAX];
+    int ret;
+
+    ret = user_path(t, LX_AT_FDCWD, a[0], true, host, NULL);
+    if (ret < 0)
+        return ret;
+    if (truncate(host, a[1]) < 0)
+        return host_errno();
+    return 0;
+}
+
+/* fd, length */
+SYSCALL(ftruncate)
+{
+    struct file *f = fd_get(t->p, a[0]);
+    long ret = 0;
+
+    if (!f)
+        return -LX_EBADF;
+    if (ftruncate(f->hfd, a[1]) < 0)
+        ret = host_errno();
+    file_put(f);
+    return ret;
+}
+
+/* fd, mode */
+SYSCALL(fchmod)
+{
+    struct file *f = fd_get(t->p, a[0]);
+    long ret = 0;
+
+    if (!f)
+        return -LX_EBADF;
+    if (fchmod(f->hfd, a[1]) < 0)
+        ret = host_errno();
+    file_put(f);
+    return ret;
+}
+
+/* dirfd, path, mode */
+SYSCALL(fchmodat)
+{
+    char host[LX_PATH_MAX];
+    int ret;
+
+    ret = user_path(t, a[0], a[1], true, host, NULL);
+    if (ret < 0)
+        return ret;
+    if (chmod(host, a[2]) < 0)
+        return host_errno();
+    return 0;
+}
+
+/* ---------- fcntl / ioctl ---------- */
+
+/* fd, cmd, arg */
+SYSCALL(fcntl)
+{
+    struct process *p = t->p;
+    int fd = a[0];
+    struct file *f = fd_get(p, fd);
+    long ret = 0;
+
+    if (!f)
+        return -LX_EBADF;
+
+    switch (a[1]) {
+    case LX_F_DUPFD:
+    case LX_F_DUPFD_CLOEXEC:
+        /* fd_install takes our reference, so no file_put here */
+        return fd_install(p, f, a[2], a[1] == LX_F_DUPFD_CLOEXEC);
+    case LX_F_GETFD:
+        ret = p->cloexec[fd];   /* FD_CLOEXEC == 1 */
+        break;
+    case LX_F_SETFD:
+        p->cloexec[fd] = a[2] & 1;
+        break;
+    case LX_F_GETFL:
+        ret = f->flags;
+        break;
+    case LX_F_SETFL:
+        /* FIXME: O_APPEND should also be set/cleared on the host fd */
+        f->flags = (f->flags & LX_O_ACCMODE) | (a[2] & (LX_O_NONBLOCK | LX_O_APPEND));
+        break;
+    default:
+        /* F_SETLK and friends etc: pretend it worked */
+        break;
+    }
+    file_put(f);
+    return ret;
+}
+
+/*
+ * termios. Same flags on linux and macOS but at different bit positions
+ * (and different c_cc indices), so translate with tables: { linux, macos }.
+ * Linux values are from include/uapi/asm-generic/termbits.h. Only the flags
+ * that exist on both sides, c_cflag is not translated at all.
+ */
+struct flag_map {
+    uint32_t lx, host;
+};
+
+static const struct flag_map iflag_map[] = {
+    { 0x0001, IGNBRK }, { 0x0002, BRKINT }, { 0x0004, IGNPAR }, { 0x0008, PARMRK },
+    { 0x0010, INPCK },  { 0x0020, ISTRIP }, { 0x0040, INLCR },  { 0x0080, IGNCR },
+    { 0x0100, ICRNL },  { 0x0400, IXON },   { 0x0800, IXANY },  { 0x1000, IXOFF },
+    { 0x2000, IMAXBEL }, { 0x4000, IUTF8 }, { 0, 0 },
+};
+static const struct flag_map oflag_map[] = {
+    { 0x01, OPOST }, { 0x04, ONLCR }, { 0x08, OCRNL }, { 0x10, ONOCR }, { 0x20, ONLRET }, { 0, 0 },
+};
+static const struct flag_map lflag_map[] = {
+    { 0x0001, ISIG },   { 0x0002, ICANON }, { 0x0008, ECHO },    { 0x0010, ECHOE },
+    { 0x0020, ECHOK },  { 0x0040, ECHONL }, { 0x0080, NOFLSH },  { 0x0100, TOSTOP },
+    { 0x0200, ECHOCTL }, { 0x0800, ECHOKE }, { 0x8000, IEXTEN }, { 0, 0 },
+};
+/* c_cc: { linux index, macos index } */
+static const uint8_t cc_map[][2] = {
+    { 0, VINTR }, { 1, VQUIT }, { 2, VERASE }, { 3, VKILL }, { 4, VEOF }, { 5, VTIME },
+    { 6, VMIN }, { 8, VSTART }, { 9, VSTOP }, { 10, VSUSP }, { 11, VEOL }, { 12, VREPRINT },
+    { 13, VDISCARD }, { 14, VWERASE }, { 15, VLNEXT }, { 16, VEOL2 },
+};
+#define NCC_MAP (sizeof(cc_map) / sizeof(cc_map[0]))
+
+static uint32_t flags_to_linux(uint32_t host, const struct flag_map *map)
+{
+    uint32_t lx = 0;
+
+    for (int i = 0; map[i].lx; i++)
+        if (host & map[i].host)
+            lx |= map[i].lx;
+    return lx;
+}
+
+static uint32_t flags_to_host(uint32_t lx, const struct flag_map *map)
+{
+    uint32_t host = 0;
+
+    for (int i = 0; map[i].lx; i++)
+        if (lx & map[i].lx)
+            host |= map[i].host;
+    return host;
+}
+
+/* fd, request, arg */
+SYSCALL(ioctl)
+{
+    struct mm *mm = t->p->mm;
+    struct file *f = fd_get(t->p, a[0]);
+    long ret = -LX_ENOTTY;      /* also what unknown ioctls get */
+    struct termios tio;
+    struct lx_termios lt;
+    int val;
+
+    if (!f)
+        return -LX_EBADF;
+
+    switch (a[1]) {
+    case LX_TCGETS:
+        /* this is also what isatty() does, so it has to fail properly for non-ttys */
+        if (tcgetattr(f->hfd, &tio) < 0)
+            break;
+        memset(&lt, 0, sizeof(lt));
+        lt.iflag = flags_to_linux(tio.c_iflag, iflag_map);
+        lt.oflag = flags_to_linux(tio.c_oflag, oflag_map);
+        lt.lflag = flags_to_linux(tio.c_lflag, lflag_map);
+        lt.cflag = 0xbf;        /* B38400 | CS8 | CREAD, nobody cares */
+        for (size_t i = 0; i < NCC_MAP; i++)
+            lt.cc[cc_map[i][0]] = tio.c_cc[cc_map[i][1]];
+        ret = copy_to_guest(mm, a[2], &lt, sizeof(lt));
+        break;
+
+    case LX_TCSETS:
+    case LX_TCSETSW:
+    case LX_TCSETSF: {
+        /* start from the current host settings to keep what we don't translate (cflag, speed) */
+        if (tcgetattr(f->hfd, &tio) < 0)
+            break;
+        if (copy_from_guest(mm, &lt, a[2], sizeof(lt)) < 0) {
+            ret = -LX_EFAULT;
+            break;
+        }
+        tio.c_iflag = flags_to_host(lt.iflag, iflag_map);
+        tio.c_oflag = flags_to_host(lt.oflag, oflag_map);
+        tio.c_lflag = flags_to_host(lt.lflag, lflag_map);
+        for (size_t i = 0; i < NCC_MAP; i++)
+            tio.c_cc[cc_map[i][1]] = lt.cc[cc_map[i][0]];
+
+        int when = TCSANOW;
+        if (a[1] == LX_TCSETSW)
+            when = TCSADRAIN;
+        else if (a[1] == LX_TCSETSF)
+            when = TCSAFLUSH;
+        ret = 0;
+        if (tcsetattr(f->hfd, when, &tio) < 0)
+            ret = host_errno();
+        break;
+    }
+
+    case LX_TIOCGWINSZ: {
+        struct winsize ws;      /* 4 shorts, same as linux */
+        if (ioctl(f->hfd, TIOCGWINSZ, &ws) == 0)
+            ret = copy_to_guest(mm, a[2], &ws, sizeof(ws));
+        break;
+    }
+
+    /*
+     * Job control: we just remember which pgrp the shell says is in the
+     * foreground. main() uses it to decide who gets ^C.
+     */
+    case LX_TIOCGPGRP:
+        if (!isatty(f->hfd))
+            break;
+        val = fg_pgid ? fg_pgid : t->p->pgid;
+        ret = copy_to_guest(mm, a[2], &val, sizeof(val));
+        break;
+    case LX_TIOCSPGRP:
+        if (!isatty(f->hfd))
+            break;
+        ret = copy_from_guest(mm, &fg_pgid, a[2], sizeof(fg_pgid));
+        break;
+
+    case LX_FIONREAD:
+        if (f->type == F_HOST && ioctl(f->hfd, FIONREAD, &val) == 0)
+            ret = copy_to_guest(mm, a[2], &val, sizeof(val));
+        break;
+    case LX_FIONBIO:
+        ret = copy_from_guest(mm, &val, a[2], sizeof(val));
+        if (ret == 0) {
+            if (val)
+                f->flags |= LX_O_NONBLOCK;
+            else
+                f->flags &= ~LX_O_NONBLOCK;
+        }
+        break;
+
+    default:
+        DBG("ioctl: unknown request %llx on fd %d\n", a[1], (int)a[0]);
+        break;
+    }
+
+    file_put(f);
+    return ret;
+}
