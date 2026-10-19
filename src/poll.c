@@ -206,3 +206,210 @@ SYSCALL(pselect6)
     }
     return count;
 }
+
+/* ---------- epoll ---------- */
+
+SYSCALL(epoll_create1)
+{
+    int kq = kqueue();
+
+    if (kq < 0)
+        return host_errno();
+    return fd_install(t->p, file_new(F_EPOLL, kq), 0, a[0] & LX_O_CLOEXEC);
+}
+
+/* epfd, op, fd, struct epoll_event * */
+SYSCALL(epoll_ctl)
+{
+    struct file *ep = fd_get(t->p, a[0]);
+    struct file *f = fd_get(t->p, a[2]);
+    int op = a[1];
+    struct lx_epoll_event ev = {0};
+    struct kevent kev[2];
+    long ret = 0;
+
+    if (!ep || !f) {
+        ret = -LX_EBADF;
+        goto out;
+    }
+    if (ep->type != F_EPOLL || f == ep) {
+        ret = -LX_EINVAL;
+        goto out;
+    }
+    if (f->type == F_HOST && !f->can_block) {
+        ret = -LX_EPERM;    /* linux doesn't allow regular files/dirs in epoll either */
+        goto out;
+    }
+    if (op != LX_EPOLL_CTL_DEL && copy_from_guest(t->p->mm, &ev, a[3], sizeof(ev)) < 0) {
+        ret = -LX_EFAULT;
+        goto out;
+    }
+
+    /* an eventfd is two host fds: readable side is the pipe's read end, writable its write end */
+    int rfd = f->hfd;
+    int wfd = (f->type == F_EVENTFD) ? f->hfd2 : f->hfd;
+
+    /*
+     * Simplest way to get ADD/MOD/DEL right: always delete both filters
+     * first (errors ignored, they may not exist) and then add what was
+     * asked for.
+     */
+    EV_SET(&kev[0], rfd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    EV_SET(&kev[1], wfd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+    kevent(ep->hfd, &kev[0], 1, NULL, 0, NULL);
+    kevent(ep->hfd, &kev[1], 1, NULL, 0, NULL);
+    if (op == LX_EPOLL_CTL_DEL)
+        goto out;
+
+    int flags = EV_ADD;
+    if (ev.events & LX_EPOLLET)
+        flags |= EV_CLEAR;
+    if (ev.events & LX_EPOLLONESHOT)
+        flags |= EV_ONESHOT;
+    int n = 0;
+    if (ev.events & LX_EPOLLIN)
+        EV_SET(&kev[n++], rfd, EVFILT_READ, flags, 0, 0, (void *)ev.data);
+    if (ev.events & LX_EPOLLOUT)
+        EV_SET(&kev[n++], wfd, EVFILT_WRITE, flags, 0, 0, (void *)ev.data);
+    if (n > 0 && kevent(ep->hfd, kev, n, NULL, 0, NULL) < 0)
+        ret = host_errno();
+
+out:
+    if (ep)
+        file_put(ep);
+    if (f)
+        file_put(f);
+    return ret;
+}
+
+/* epfd, events, maxevents, timeout (ms), sigmask, sigsetsize */
+SYSCALL(epoll_pwait)
+{
+    struct file *ep = fd_get(t->p, a[0]);
+    int maxevents = a[2];
+    int timeout_ms = a[3];
+    int64_t deadline = -1;
+    long ret = 0;
+
+    if (!ep)
+        return -LX_EBADF;
+    if (ep->type != F_EPOLL || maxevents <= 0) {
+        ret = -LX_EINVAL;
+        goto out;
+    }
+    if (a[4] && set_temp_sigmask(t, a[4]) < 0) {
+        ret = -LX_EFAULT;
+        goto out;
+    }
+    if (maxevents > MAX_EVENTS)
+        maxevents = MAX_EVENTS;
+    if (timeout_ms >= 0)
+        deadline = mono_ns() + timeout_ms * 1000000ll;
+
+    for (;;) {
+        struct kevent kev[MAX_EVENTS];
+        struct lx_epoll_event out[MAX_EVENTS];
+        struct timespec zero = {0, 0};
+
+        /* zero timeout: only collect what's there, the sleeping happens below */
+        int n = kevent(ep->hfd, NULL, 0, kev, maxevents, &zero);
+        if (n > 0) {
+            for (int i = 0; i < n; i++) {
+                uint32_t events;
+                if (kev[i].filter == EVFILT_READ) {
+                    events = LX_EPOLLIN;
+                    if (kev[i].flags & EV_EOF)      /* writer is gone */
+                        events |= LX_EPOLLHUP | LX_EPOLLRDHUP;
+                } else {
+                    events = LX_EPOLLOUT;
+                    if (kev[i].flags & EV_EOF)      /* reader is gone */
+                        events |= LX_EPOLLERR;
+                }
+                out[i].events = events;
+                out[i].pad = 0;
+                out[i].data = (uint64_t)kev[i].udata;
+            }
+            ret = n;
+            if (copy_to_guest(t->p->mm, a[1], out, n * sizeof(struct lx_epoll_event)) < 0)
+                ret = -LX_EFAULT;
+            break;
+        }
+
+        int64_t left = -1;
+        if (deadline >= 0) {
+            left = deadline - (int64_t)mono_ns();
+            if (left <= 0)
+                break;
+        }
+        if (signal_pending(t)) {
+            ret = -LX_EINTR;
+            break;
+        }
+        /* a kqueue fd is itself pollable (readable when it has events pending) */
+        struct pollfd pfd = { .fd = ep->hfd, .events = POLLIN };
+        task_block(t, &pfd, 1, left);
+    }
+
+out:
+    file_put(ep);
+    return ret;
+}
+
+/* ---------- eventfd ---------- */
+
+/* initval, flags */
+SYSCALL(eventfd2)
+{
+    int h[2];
+
+    if (pipe(h) < 0)
+        return host_errno();
+    fcntl(h[0], F_SETFL, O_NONBLOCK);
+    fcntl(h[1], F_SETFL, O_NONBLOCK);
+
+    struct file *f = file_new(F_EVENTFD, h[0]);
+    f->hfd2 = h[1];
+    f->flags = 2 | (a[1] & LX_O_NONBLOCK);     /* O_RDWR */
+    f->counter = (uint32_t)a[0];
+    if (f->counter)
+        write(h[1], "", 1);
+    return fd_install(t->p, f, 0, a[1] & LX_O_CLOEXEC);
+}
+
+/* invariant: the pipe has exactly one byte in it iff counter != 0 */
+
+long eventfd_read(struct task *t, struct file *f, uint64_t ubuf, size_t len)
+{
+    char c;
+
+    if (len < 8)
+        return -LX_EINVAL;
+    while (f->counter == 0) {
+        if (f->flags & LX_O_NONBLOCK)
+            return -LX_EAGAIN;
+        if (signal_pending(t))
+            return -LX_ERESTARTSYS;
+        struct pollfd pfd = { .fd = f->hfd, .events = POLLIN };
+        task_block(t, &pfd, 1, -1);
+    }
+    if (copy_to_guest(t->p->mm, ubuf, &f->counter, 8) < 0)
+        return -LX_EFAULT;
+    f->counter = 0;
+    read(f->hfd, &c, 1);
+    return 8;
+}
+
+long eventfd_write(struct task *t, struct file *f, uint64_t ubuf, size_t len)
+{
+    uint64_t val;
+
+    if (len < 8)
+        return -LX_EINVAL;
+    if (copy_from_guest(t->p->mm, &val, ubuf, 8) < 0)
+        return -LX_EFAULT;
+    /* TODO: should block (or EAGAIN) if the counter would overflow */
+    if (f->counter == 0 && val != 0)
+        write(f->hfd2, "", 1);
+    f->counter += val;
+    return 8;
+}
