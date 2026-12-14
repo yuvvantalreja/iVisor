@@ -1,4 +1,4 @@
-# iVisor-proto
+# iVisor
 
 A gVisor-style user-space kernel that runs unmodified Linux arm64 binaries on Apple silicon, with no
 guest kernel. The program uses Apple's Hypervisor.framework to trap every syscall 
@@ -40,7 +40,6 @@ scripts/fetch-rootfs.sh   # optional: Alpine mini root filesystem into ./rootfs
 The guest program runs at EL0 of a virtual CPU. When it executes
 `svc #0`, the CPU does what it always does, it switches to EL1
 and jumps to the exception vector. 
-```
 
 The CPU saved the user pc and flags in `ELR_EL1` when it handles the 
 exception, and `eret` restores them. 
